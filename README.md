@@ -2,6 +2,16 @@
 
 A Python SDK for downloading patents from Google Patents with MCP support.
 
+## One-Line Install for AI Agents
+
+Send the following instruction to your coding agent (OpenCode / Cursor / Claw, etc.) to auto-install and configure the skill:
+
+```
+Read https://raw.githubusercontent.com/Edison-A-N/patent_downloader/main/docs/skills/install.md and follow the steps to install.
+```
+
+See [`docs/skills/usage.md`](docs/skills/usage.md) for detailed CLI usage.
+
 ## Features
 
 - Download patent PDFs from Google Patents
