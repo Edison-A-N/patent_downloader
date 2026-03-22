@@ -65,7 +65,7 @@ If the output includes a patent title and URL, the installation was successful.
 Read the contents of [usage.md](https://raw.githubusercontent.com/Edison-A-N/patent_downloader/main/docs/skills/usage.md) and save it as a skill in your environment:
 
 - **OpenCode**: Save to `~/.opencode/skills/patent-downloader/SKILL.md`
-- **Cursor**: Save to `.cursor/rules/patent-downloader.md`
+- **Cursor**: Save to `~/.cursor/skills-cursor/patent-downloader/SKILL.md`
 - **Other agents**: Save to the corresponding skill / rule / instruction directory
 
 Once saved, future sessions can reference patent-downloader usage directly without re-reading this installation document.
