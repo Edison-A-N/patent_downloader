@@ -1,15 +1,17 @@
 """Main patent downloader implementation."""
 
-import os
-import requests
-from pathlib import Path
-from typing import Dict, List, Optional, Callable
-from bs4 import BeautifulSoup
-import logging
 import concurrent.futures
+import logging
+import os
+import re
 import threading
 import time
 from functools import wraps
+from pathlib import Path
+from typing import Callable, Dict, List, Optional
+
+import requests
+from bs4 import BeautifulSoup
 
 from .file_utils import read_patent_numbers_from_file
 from .exceptions import (
@@ -108,9 +110,9 @@ class PatentDownloader:
         """
         try:
             self._validate_patent_number(patent_number)
-            patent_url = f"https://patents.google.com/patent/{patent_number}/en"
-            pdf_link = self._retrieve_pdf_link(patent_number, patent_url)
-            return self._download_pdf_data(pdf_link, patent_number, patent_url)
+            patent_page = self._fetch_patent_page(patent_number)
+            pdf_link = self._retrieve_pdf_link(patent_number, patent_page)
+            return self._download_pdf_data(pdf_link, patent_number, patent_page.url)
         except Exception as e:
             raise DownloadFailedError(f"Error downloading patent {patent_number}: {e}") from e
 
@@ -134,20 +136,19 @@ class PatentDownloader:
         """
         try:
             self._validate_patent_number(patent_number)
-
-            patent_url = f"https://patents.google.com/patent/{patent_number}/en"
+            patent_page = self._fetch_patent_page(patent_number)
 
             # Expand ~ to home directory
             output_path = Path(os.path.expanduser(output_dir))
             output_path.mkdir(parents=True, exist_ok=True)
 
-            pdf_link = self._retrieve_pdf_link(patent_number, patent_url)
+            pdf_link = self._retrieve_pdf_link(patent_number, patent_page)
 
             if not pdf_link:
                 raise PatentNotFoundError(f"Could not find PDF download link for patent {patent_number}")
 
             # Download the PDF
-            return self._download_pdf(pdf_link, patent_number, output_path, patent_url)
+            return self._download_pdf(pdf_link, patent_number, output_path, patent_page.url)
 
         except requests.RequestException as e:
             raise NetworkError(f"Network error: {e}") from e
@@ -260,11 +261,9 @@ class PatentDownloader:
         try:
             self._validate_patent_number(patent_number)
 
-            patent_url = f"https://patents.google.com/patent/{patent_number}/en"
-            response = self.session.get(patent_url, timeout=self.timeout)
-            response.raise_for_status()
+            response = self._fetch_patent_page(patent_number)
 
-            return self._parse_patent_info(response.content, patent_number, patent_url)
+            return self._parse_patent_info(response.content, patent_number, response.url)
 
         except requests.RequestException as e:
             raise NetworkError(f"Network error: {e}") from e
@@ -281,32 +280,44 @@ class PatentDownloader:
             raise InvalidPatentNumberError("Patent number too short")
 
     @retry_on_network_error(max_retries=3)
-    def _retrieve_pdf_link(self, patent_number: str, patent_url: str) -> str:
-        """
-        Download a patent PDF from Google Patents and return the data as bytes.
+    def _fetch_patent_page(self, patent_number: str) -> requests.Response:
+        """Fetch the best matching Google Patents page for a patent number."""
+        attempted_urls: List[str] = []
+        last_exception: Optional[requests.RequestException] = None
 
-        Args:
-            patent_number: The patent number to download (e.g., "WO2013078254A1")
+        for candidate in self._normalize_patent_candidates(patent_number):
+            patent_url = f"https://patents.google.com/patent/{candidate}/en"
+            attempted_urls.append(patent_url)
 
-        Returns:
-            bytes: The PDF data as bytes
+            try:
+                response = self.session.get(patent_url, timeout=self.timeout, allow_redirects=True)
+                if response.status_code == 404:
+                    continue
+                response.raise_for_status()
+                return response
+            except requests.RequestException as e:
+                last_exception = e
 
-        Raises:
-            InvalidPatentNumberError: If patent number is invalid
-            PatentNotFoundError: If patent is not found
-            DownloadFailedError: If download fails
-            NetworkError: If there's a network error
-        """
+        if last_exception:
+            raise NetworkError(
+                f"Failed to fetch Google Patents page for {patent_number}. Tried: {', '.join(attempted_urls)}"
+            ) from last_exception
+
+        raise PatentNotFoundError(
+            f"Could not find Google Patents page for {patent_number}. Tried: {', '.join(attempted_urls)}"
+        )
+
+    @retry_on_network_error(max_retries=3)
+    def _retrieve_pdf_link(self, patent_number: str, patent_page: requests.Response) -> str:
+        """Probe candidate download URLs and return the first verified PDF endpoint."""
         try:
-            response = self.session.get(patent_url, timeout=self.timeout)
-            response.raise_for_status()
+            candidate_urls = self._build_pdf_candidate_urls(patent_page, patent_number)
+            for candidate_url in candidate_urls:
+                verified_url = self._probe_pdf_url(candidate_url, patent_page.url)
+                if verified_url:
+                    return verified_url
 
-            pdf_link = self._find_pdf_link(response.content, patent_number)
-
-            if not pdf_link:
-                raise PatentNotFoundError(f"Could not find PDF download link for patent {patent_url}")
-
-            return pdf_link
+            raise PatentNotFoundError(f"Could not find a verified PDF download link for patent {patent_number}")
 
         except requests.RequestException as e:
             raise NetworkError(f"Network error: {e}") from e
@@ -315,52 +326,102 @@ class PatentDownloader:
         except Exception as e:
             raise DownloadFailedError(f"Unexpected error: {e}") from e
 
-    def _find_pdf_link(self, content: bytes, patent_number: str) -> Optional[str]:
-        """Find PDF download link in the patent page."""
-        soup = BeautifulSoup(content, "html.parser")
+    def _normalize_patent_candidates(self, patent_number: str) -> List[str]:
+        """Generate likely publication identifiers used by Google Patents."""
+        patent = patent_number.strip().upper()
+        patent = patent.removeprefix("PATENT/")
+        patent = re.sub(r"\s+", "", patent)
 
-        # Try multiple strategies to find the PDF link
-        pdf_link = None
+        candidates: List[str] = []
+        for value in (patent, patent.removesuffix("/EN"), patent.removesuffix("/FR")):
+            if value and value not in candidates:
+                candidates.append(value)
 
-        # Strategy 1: Look for download links with PDF in href
+        if re.fullmatch(r"[A-Z]{2}\d{6,}", patent):
+            for suffix in ("A1", "A2", "B1", "B2"):
+                value = patent + suffix
+                if value not in candidates:
+                    candidates.append(value)
+
+        return candidates
+
+    def _build_pdf_candidate_urls(self, patent_page: requests.Response, patent_number: str) -> List[str]:
+        """Collect likely PDF endpoints from the patent page and known Google storage URLs."""
+        soup = BeautifulSoup(patent_page.content, "html.parser")
+        candidate_urls: List[str] = []
+
         for link in soup.find_all("a", href=True):
-            href = link.get("href", "").lower()
-            text = link.get_text().lower()
-            if ("download" in href or "download" in text) and "pdf" in href:
-                pdf_link = link["href"]
-                break
+            href = requests.compat.urljoin(patent_page.url, link["href"])
+            link_text = " ".join(link.get_text(" ", strip=True).split()).lower()
+            href_lower = href.lower()
 
-        # Strategy 2: Look for "Download PDF" text
-        if not pdf_link:
-            for link in soup.find_all("a", href=True):
-                text = link.get_text().strip()
-                if text.lower() == "download pdf" or "download" in text.lower():
-                    pdf_link = link["href"]
-                    break
+            if ".pdf" in href_lower or "download" in href_lower or "download" in link_text:
+                self._append_candidate_url(candidate_urls, href)
 
-        # Strategy 3: Look for download patterns in href
-        if not pdf_link:
-            for link in soup.find_all("a", href=True):
-                href = link.get("href", "")
-                if "/download" in href or "download=true" in href:
-                    pdf_link = href
-                    break
+        publication = self._extract_publication_from_response(patent_page) or patent_number.upper()
+        publication_candidates = [publication, *self._normalize_patent_candidates(patent_number)]
 
-        # Strategy 4: Try common download URLs
-        if not pdf_link:
-            pdf_link = f"https://patents.google.com/patent/{patent_number}/en/download"
+        for publication_candidate in publication_candidates:
+            self._append_candidate_url(
+                candidate_urls,
+                f"https://patentimages.storage.googleapis.com/pdfs/{publication_candidate}.pdf",
+            )
+            self._append_candidate_url(
+                candidate_urls,
+                f"https://patentimages.storage.googleapis.com/{publication_candidate}.pdf",
+            )
+            self._append_candidate_url(
+                candidate_urls,
+                f"https://patents.google.com/patent/{publication_candidate}/en/download",
+            )
+            self._append_candidate_url(
+                candidate_urls,
+                f"https://patents.google.com/xhr/query?url=patent={publication_candidate}&download=true",
+            )
 
-        if not pdf_link:
-            pdf_link = f"https://patents.google.com/xhr/query?url=patent={patent_number}&download=true"
+        return candidate_urls
 
-        # Normalize the URL
-        if pdf_link:
-            if pdf_link.startswith("/"):
-                pdf_link = f"https://patents.google.com{pdf_link}"
-            elif not pdf_link.startswith("http"):
-                pdf_link = f"https://patents.google.com/{pdf_link}"
+    def _append_candidate_url(self, candidate_urls: List[str], url: str) -> None:
+        """Append a candidate URL if it is non-empty and not already present."""
+        if url and url not in candidate_urls:
+            candidate_urls.append(url)
 
-        return pdf_link
+    def _extract_publication_from_response(self, patent_page: requests.Response) -> Optional[str]:
+        """Extract the canonical publication number from a Google Patents page."""
+        soup = BeautifulSoup(patent_page.content, "html.parser")
+        canonical = soup.find("link", rel="canonical")
+        canonical_url = canonical.get("href") if canonical else patent_page.url
+        match = re.search(r"/patent/([^/]+)/", canonical_url)
+        if match:
+            return match.group(1).upper()
+        return None
+
+    def _is_pdf_response(self, response: requests.Response) -> bool:
+        """Return True when a response looks like a real PDF."""
+        content_type = response.headers.get("content-type", "").lower()
+        return response.content.startswith(b"%PDF-") or "application/pdf" in content_type
+
+    def _probe_pdf_url(self, url: str, referer: str) -> Optional[str]:
+        """Probe a candidate URL and return the verified PDF URL if valid."""
+        try:
+            response = self.session.get(url, headers={"Referer": referer}, timeout=self.timeout, allow_redirects=True)
+            response.raise_for_status()
+        except requests.RequestException as e:
+            logger.warning("Failed probing PDF candidate %s: %s", url, e)
+            return None
+
+        if self._is_pdf_response(response):
+            return response.url
+
+        content_type = response.headers.get("content-type", "")
+        snippet = response.text[:120].strip().replace("\n", " ")
+        logger.warning(
+            "Rejected non-PDF response from %s (content-type=%s, snippet=%s)",
+            response.url,
+            content_type or "unknown",
+            snippet,
+        )
+        return None
 
     @retry_on_network_error(max_retries=3)
     def _download_pdf_data(self, pdf_link: str, patent_number: str, referer: str) -> bytes:
@@ -377,14 +438,12 @@ class PatentDownloader:
             pdf_response = self.session.get(pdf_link, headers=headers, timeout=self.timeout)
             pdf_response.raise_for_status()
 
-            # Verify it's actually a PDF
-            content_type = pdf_response.headers.get("content-type", "").lower()
-            if "pdf" not in content_type and not pdf_response.content.startswith(b"%PDF"):
-                warning_msg = f"Response doesn't appear to be a PDF (Content-Type: {content_type})"
-                if self.progress_logger:
-                    self.progress_logger.log_message(warning_msg, "warning")
-                else:
-                    logger.warning(warning_msg)
+            if not self._is_pdf_response(pdf_response):
+                content_type = pdf_response.headers.get("content-type", "").lower()
+                raise DownloadFailedError(
+                    f"Refusing to save non-PDF response for patent {patent_number} "
+                    f"(content-type: {content_type or 'unknown'})"
+                )
 
             success_msg = (
                 f"Successfully downloaded PDF data for patent {patent_number} ({len(pdf_response.content)} bytes)"
