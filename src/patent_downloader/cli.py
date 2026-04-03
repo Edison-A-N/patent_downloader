@@ -3,6 +3,7 @@
 import argparse
 import sys
 
+from . import __version__
 from .downloader import PatentDownloader
 from .exceptions import PatentDownloadError
 from .progress_logger import setup_progress_logging, get_progress_logger
@@ -168,6 +169,7 @@ Examples:
         default=0,
         help="Increase verbosity level (use -v for INFO, -vv for DEBUG, -vvv for TRACE)",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}", help="Show version and exit")
 
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
 
