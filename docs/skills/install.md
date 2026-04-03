@@ -23,10 +23,10 @@ uvx --version
 
 ## Step 2 — Install patent-downloader CLI
 
-Use `uvx` to install from PyPI (no virtual environment needed, ready to use immediately):
+Use `uvx` to run the latest PyPI version every time (no virtual environment needed, ready to use immediately). Always include `@latest` so `uvx` refreshes any cached tool version:
 
 ```bash
-uvx patent-downloader download --help
+uvx patent-downloader@latest download --help
 ```
 
 Verify installation: the output should contain `Download patent(s)` and a list of available parameters.
@@ -36,7 +36,7 @@ Verify installation: the output should contain `Download patent(s)` and a list o
 If the user needs to use it frequently, suggest adding an alias to the shell config:
 
 ```bash
-alias patent-dl='uvx patent-downloader'
+alias patent-dl='uvx patent-downloader@latest'
 ```
 
 ## Step 3 — Verify
@@ -44,7 +44,7 @@ alias patent-dl='uvx patent-downloader'
 Run a simple command to confirm everything works:
 
 ```bash
-uvx patent-downloader info WO2013078254A1
+uvx patent-downloader@latest info WO2013078254A1
 ```
 
 Expected output:
